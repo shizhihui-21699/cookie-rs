@@ -1,3 +1,76 @@
+# Changelog
+
+## Unreleased
+
+### Security Fixes
+
+  * **Signed cookie values are now bound to the cookie's name.**
+
+    Previously, the HMAC covered only the value. A value legitimately signed for
+    one cookie (say, a harmless preference) verified under _any_ other name, so
+    a client could copy it into a security-sensitive cookie (say, a session) and
+    have it accepted. The MAC now covers the cookie's name and value with an
+    unambiguous, length-prefixed encoding, matching the `PrivateJar`, which
+    already authenticated the name as associated data. A signed value from an
+    older version no longer verifies and must be re-issued.
+
+  * **Names that only have a cookie prefix after percent-decoding are rejected.**
+
+    `Cookie::parse_encoded()` and `Cookie::split_parse_encoded()` now return
+    `ParseError::EncodedPrefix` for a name such as `%5F%5FHost-session` that
+    decodes to a `__Host-`, `__Secure-`, `__Http-`, or `__Host-Http-` prefixed
+    name. Browsers never decode a cookie's name, so such a cookie was never held
+    to the prefix's requirements; decoding it on the server produced a
+    `__Host-` cookie that carried none of the prefix's guarantees.
+
+  * **Only spaces and tabs are trimmed when parsing.**
+
+    Parsing trimmed all Unicode whitespace, so `\u{a0}__Host-session` parsed as
+    `__Host-session`, again giving a prefixed name the prefix's appearance
+    without its guarantees. Only space and horizontal tab are whitespace in
+    RFC 6265.
+
+  * **Dates before the Unix epoch are written as the Unix epoch.**
+
+    Some clients treat an `Expires` before the epoch as a session cookie rather
+    than as an expired one, so a removal cookie could be ignored and the cookie
+    resurrected. Parsing an unrepresentable pre-epoch date likewise yields the
+    epoch, keeping it in the past.
+
+  * Parsed secure cookies in the existing tests were re-generated to cover the
+    new name-bound MAC.
+
+### Fixes
+
+  * An empty `Max-Age` (for example `Max-Age=` or `Max-Age=-`) is ignored
+    instead of being read as `u64::MAX` seconds, i.e. a cookie that never
+    expires.
+
+  * A `Max-Age` is written as at most `i64::MAX` and parsed as at most
+    `i64::MAX`, so what is parsed, written, and parsed again is unchanged.
+
+  * `Cookie` equality now compares `SameSite`, and compares `Path`
+    case-sensitively; `Domain` remains case-insensitive.
+
+  * Private cookie nonces are drawn directly from the OS, avoiding repeated
+    nonces after a process forks.
+
+  * `SignedJar::add_original()` and `PrivateJar::add_original()` are documented
+    as signing/encrypting whatever they are given: they must not be used to
+    seed a jar from a client's `Cookie` header. Use `CookieJar::add_original()`.
+
+  * `PrefixedJar::get()` documents that a signed or private cookie's value is
+    bound to the prefixed name, so the stripped cookie does not verify.
+
+### Testing
+
+  * Added `tests/security.rs`: property tests (with `proptest`) for
+    encode/parse round-trips, no-injection on encoding, and no-panic on
+    arbitrary input; tamper, wrong-key, and cross-name resistance for the
+    signed and private jars; and adversarial inputs for percent-encoded
+    prefixes, Unicode whitespace, empty and huge `Max-Age`, pre-epoch
+    `Expires`, and prefix-jar trust boundaries.
+
 # Version 0.18
 
 ## Version 0.18.1 (Mar 25, 2024)

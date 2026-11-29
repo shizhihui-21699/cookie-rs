@@ -36,6 +36,9 @@ rand = { version = "0.10", optional = true }
 hkdf = { version = "0.13", optional = true }
 subtle = { version = "2.3", optional = true }
 
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "nightly"]

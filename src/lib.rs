@@ -114,7 +114,7 @@ use std::ascii::AsciiExt;
 
 use std::time::{Duration, SystemTime};
 
-use crate::parse::parse_cookie;
+use crate::parse::{parse_cookie, trim};
 pub use crate::parse::ParseError;
 pub use crate::builder::CookieBuilder;
 pub use crate::jar::{CookieJar, Delta, Iter};
@@ -760,6 +760,10 @@ impl<'c> Cookie<'c> {
 
     /// Returns the specified max-age of the cookie if one was specified.
     ///
+    /// **Note:** A parsed `Max-Age` can be as large as `i64::MAX` seconds. As
+    /// such, adding a `Max-Age` to a `SystemTime` with `+` can overflow and
+    /// panic. Use [`SystemTime::checked_add()`] instead.
+    ///
     /// # Example
     ///
     /// ```
@@ -1329,7 +1333,8 @@ impl<'c> Cookie<'c> {
         }
 
         if let Some(max_age) = self.max_age() {
-            write!(f, "; Max-Age={}", max_age.as_secs())?;
+            // Not every client can read a `Max-Age` larger than `i64::MAX`.
+            write!(f, "; Max-Age={}", max_age.as_secs().min(i64::MAX as u64))?;
         }
 
         if let Some(time) = self.expires_datetime() {
@@ -1617,13 +1622,13 @@ impl<'c> Iterator for SplitCookies<'c> {
                 .unwrap_or(self.string.len());
 
             self.last = j + 1;
-            if self.string[i..j].chars().all(|c| c.is_whitespace()) {
+            if trim(&self.string[i..j]).is_empty() {
                 continue;
             }
 
             return Some(match self.string {
-                Cow::Borrowed(s) => parse_cookie(s[i..j].trim(), self.decode),
-                Cow::Owned(ref s) => parse_cookie(s[i..j].trim().to_owned(), self.decode),
+                Cow::Borrowed(s) => parse_cookie(trim(&s[i..j]), self.decode),
+                Cow::Owned(ref s) => parse_cookie(trim(&s[i..j]).to_owned(), self.decode),
             })
         }
 
@@ -1763,19 +1768,16 @@ impl<'a, 'b> PartialEq<Cookie<'b>> for Cookie<'a> {
             && self.http_only() == other.http_only()
             && self.secure() == other.secure()
             && self.partitioned() == other.partitioned()
+            && self.same_site() == other.same_site()
             && self.max_age() == other.max_age()
-            && self.expires() == other.expires();
+            && self.expires() == other.expires()
+            && self.path() == other.path();
 
         if !so_far_so_good {
             return false;
         }
 
-        match (self.path(), other.path()) {
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
-            (None, None) => {}
-            _ => return false,
-        };
-
+        // A `Domain` is case-insensitive. A `Path`, compared above, is not.
         match (self.domain(), other.domain()) {
             (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
             (None, None) => {}
@@ -2027,7 +2029,32 @@ mod tests {
 
         let mut cookie = Cookie::new("foo", "bar");
         cookie.set_max_age(Duration::MAX);
-        assert_eq!(cookie.unescaped().to_string(), format!("foo=bar; Max-Age={}", u64::MAX));
+        assert_eq!(cookie.unescaped().to_string(), format!("foo=bar; Max-Age={}", i64::MAX));
+
+        cookie.set_max_age(Duration::from_secs(i64::MAX as u64));
+        assert_eq!(cookie.unescaped().to_string(), format!("foo=bar; Max-Age={}", i64::MAX));
+
+        cookie.set_max_age(Duration::from_secs(i64::MAX as u64 - 1));
+        assert_eq!(cookie.unescaped().to_string(), format!("foo=bar; Max-Age={}", i64::MAX - 1));
+    }
+
+    #[test]
+    fn format_date_before_epoch() {
+        // A date before the Unix epoch is written as the Unix epoch: some
+        // clients treat an earlier date as a session cookie, not an expired one.
+        let expected = "foo=bar; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+
+        for before in [Duration::from_secs(1), Duration::from_secs(86_400), Duration::from_secs(1 << 40)] {
+            let Some(expires) = SystemTime::UNIX_EPOCH.checked_sub(before) else { continue };
+            let cookie = Cookie::build(("foo", "bar")).expires(expires).build();
+            assert_eq!(cookie.expires_datetime(), Some(expires));
+            assert_eq!(cookie.unescaped().to_string(), expected);
+        }
+
+        // What is written is parsed back as a date in the past.
+        let cookie = Cookie::build(("foo", "bar")).expires(SystemTime::UNIX_EPOCH).build();
+        let parsed = Cookie::parse(cookie.unescaped().to_string()).unwrap();
+        assert!(parsed.expires_datetime().is_some_and(|t| t <= SystemTime::UNIX_EPOCH));
     }
 
     #[test]

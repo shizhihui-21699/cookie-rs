@@ -6,7 +6,7 @@ use crate::{Cookie, CookieJar};
 
 use aes_gcm::aead::{generic_array::GenericArray, Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
-use rand::Rng;
+use rand::TryRng;
 
 // Keep these in sync, and keep the key len synced with the `private` docs as
 // well as the `KEYS_INFO` const in secure::Key.
@@ -21,6 +21,19 @@ pub(crate) const KEY_LEN: usize = 32;
 /// `PrivateJar` are simultaneously assured confidentiality, integrity, and
 /// authenticity. In other words, clients cannot discover nor tamper with the
 /// contents of a cookie, nor can they fabricate cookie data.
+///
+/// A cookie's value is bound to the cookie's name: a value encrypted for one
+/// name fails to decrypt under any other name.
+///
+/// **Note:** Only a cookie's name and value are authenticated. A cookie's
+/// attributes, including `Expires` and `Max-Age`, are _not_: a client can keep
+/// a private cookie, and send it back, after it expires. As such, if a value
+/// must not be accepted after a certain time, store that time in the value
+/// itself and check it.
+///
+/// **Note:** Cookies are encrypted with AES-256-GCM using a randomly generated
+/// nonce. As such, a single [`Key`] should not be used to encrypt more than
+/// 2<sup>32</sup> cookies. If you expect to exceed this limit, rotate keys.
 #[cfg_attr(all(nightly, doc), doc(cfg(feature = "private")))]
 pub struct PrivateJar<J> {
     parent: J,
@@ -47,9 +60,10 @@ impl<J> PrivateJar<J> {
         let (in_out, tag) = in_out.split_at_mut(cookie_val.len());
         in_out.copy_from_slice(cookie_val);
 
-        // Fill nonce piece with random data.
-        let mut rng = rand::rng();
-        rng.fill_bytes(nonce);
+        // Fill nonce piece with random data from the OS. We don't use a
+        // userspace RNG as it may yield the same nonces after a process forks.
+        let mut rng = rand::rngs::SysRng;
+        rng.try_fill_bytes(nonce).expect("couldn't random fill nonce");
         let nonce = GenericArray::clone_from_slice(nonce);
 
         // Perform the actual sealing operation, using the cookie's name as
@@ -171,9 +185,13 @@ impl<J: BorrowMut<CookieJar>> PrivateJar<J> {
     /// Adds an "original" `cookie` to parent jar. The cookie's value is
     /// encrypted with authenticated encryption assuring confidentiality,
     /// integrity, and authenticity. Adding an original cookie does not affect
-    /// the [`CookieJar::delta()`] computation. This method is intended to be
-    /// used to seed the cookie jar with cookies received from a client's HTTP
-    /// message.
+    /// the [`CookieJar::delta()`] computation.
+    ///
+    /// **Warning:** This method encrypts `cookie`. Do _not_ use this method to
+    /// add cookies received from a client's HTTP message: a cookie added in
+    /// this manner is retrievable from this jar regardless of where it came
+    /// from. To seed a jar with cookies received from a client, use
+    /// [`CookieJar::add_original()`] on the parent jar.
     ///
     /// For accurate `delta` computations, this method should not be called
     /// after calling `remove`.
@@ -260,5 +278,82 @@ mod test {
         let private = jar.private(&key);
         assert_eq!(private.get("encrypted_with_ring014").unwrap().value(), "Tamper-proof");
         assert_eq!(private.get("encrypted_with_ring016").unwrap().value(), "Tamper-proof");
+    }
+
+    #[test]
+    fn add_original_encrypts() {
+        let key = Key::generate();
+        let mut jar = CookieJar::new();
+        jar.private_mut(&key).add_original(("name", "value"));
+
+        assert_ne!(jar.get("name").unwrap().value(), "value");
+        assert!(!jar.get("name").unwrap().value().contains("value"));
+        assert_eq!(jar.private(&key).get("name").unwrap().value(), "value");
+        assert_eq!(jar.delta().count(), 0);
+    }
+
+    #[test]
+    fn name_is_authenticated() {
+        // AAD is the cookie's name: a value sealed for one name does not open
+        // under another.
+        let key = Key::generate();
+        let mut jar = CookieJar::new();
+        jar.private_mut(&key).add(("a", "value"));
+
+        let value = jar.get("a").unwrap().value().to_string();
+        jar.add(("b", value.clone()));
+        assert!(jar.private(&key).get("b").is_none());
+        assert!(jar.private(&key).decrypt(Cookie::new("b", value)).is_none());
+    }
+
+    #[test]
+    fn decrypted_value_must_be_utf8() {
+        use aes_gcm::aead::{generic_array::GenericArray, AeadInPlace, KeyInit};
+        use aes_gcm::Aes256Gcm;
+        use rand::Rng;
+
+        let key = Key::generate();
+
+        // Seal `plaintext` for `name` exactly as `PrivateJar` does.
+        let seal = |name: &str, plaintext: &[u8]| {
+            let mut data = vec![0u8; super::NONCE_LEN + plaintext.len() + super::TAG_LEN];
+            let (nonce, rest) = data.split_at_mut(super::NONCE_LEN);
+            let (in_out, tag) = rest.split_at_mut(plaintext.len());
+            in_out.copy_from_slice(plaintext);
+            rand::rng().fill_bytes(nonce);
+
+            let aead = Aes256Gcm::new(GenericArray::from_slice(key.encryption()));
+            let aad_tag = aead
+                .encrypt_in_place_detached(GenericArray::from_slice(nonce), name.as_bytes(), in_out)
+                .expect("encryption failure!");
+
+            tag.copy_from_slice(&aad_tag);
+            crate::secure::base64::encode(&data)
+        };
+
+        let mut jar = CookieJar::new();
+
+        // A seal that authenticates but does not decode as UTF-8 is rejected.
+        jar.add(Cookie::new("name", seal("name", &[0xFF, 0xFE, 0x00])));
+        assert!(jar.private(&key).get("name").is_none());
+
+        // A seal that does decode as UTF-8 is accepted.
+        jar.add(Cookie::new("name", seal("name", b"ok")));
+        assert_eq!(jar.private(&key).get("name").unwrap().value(), "ok");
+    }
+
+    #[test]
+    fn nonces_differ() {
+        // Encrypting the same name/value twice yields distinct seals: the
+        // nonce is random, and a repeated nonce under one key would leak.
+        let key = Key::generate();
+        let mut jar = CookieJar::new();
+        jar.private_mut(&key).add(("name", "value"));
+        let first = jar.get("name").unwrap().value().to_string();
+        jar.private_mut(&key).add(("name", "value"));
+        let second = jar.get("name").unwrap().value().to_string();
+
+        assert_ne!(first, second);
+        assert_eq!(jar.private(&key).get("name").unwrap().value(), "value");
     }
 }
